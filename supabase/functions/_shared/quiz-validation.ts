@@ -1,3 +1,5 @@
+import { parseStudyDiagram } from "./study-diagram.ts";
+
 export const INVALID_QUIZ_TOPIC =
   "That doesn't look like a topic in your exam syllabus. Enter a topic such as Chemical Bonding or Kinematics.";
 
@@ -55,6 +57,16 @@ export function validateGeneratedQuestions(value: unknown, count: number) {
     const key = q.question.trim().toLowerCase();
     if (seen.has(key)) throw new Error("The AI returned duplicate questions. Please try again.");
     seen.add(key);
+    for (const content of [q.question, ...q.options, q.explanation]) {
+      const diagrams = content.matchAll(/```(?:diagram|molecule)\s*\n([\s\S]*?)(?:```|$)/g);
+      for (const match of diagrams) {
+        try {
+          parseStudyDiagram(JSON.parse(match[1]));
+        } catch {
+          throw new Error("The AI returned an invalid diagram. Please try again.");
+        }
+      }
+    }
     return {
       question: q.question.trim(),
       options: (q.options as string[]).map((o) => o.trim()),

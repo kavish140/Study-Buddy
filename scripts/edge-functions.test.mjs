@@ -28,27 +28,12 @@ async function loadFunction(t, name, overrides = {}) {
   const source = (
     await readFile(new URL(`../supabase/functions/${name}/index.ts`, import.meta.url), "utf8")
   )
-    .replace(
-      '"../_shared/quiz-validation.ts"',
-      JSON.stringify(
-        new URL("../supabase/functions/_shared/quiz-validation.ts", import.meta.url).href,
-      ),
+    .replace(/"(\.\.\/_shared\/[^\"]+)"/g, (_match, path) =>
+      JSON.stringify(new URL(`../supabase/functions/${name}/${path}`, import.meta.url).href),
     )
     .replace(
       /^import .*createClient.*;$/m,
       'const createClient = () => ({ from: () => { const q = { select: () => q, eq: () => q, order: () => q, gte: () => q, limit: () => q, abortSignal: async () => ({data: [{display_name: "Ada"}], count: 1, error: null}) }; return q; }, auth: { getUser: async () => ({ data: { user: { id: "test-user" } }, error: null }) } });',
-    )
-    .replace(
-      '"../_shared/student-context.ts"',
-      JSON.stringify(
-        new URL("../supabase/functions/_shared/student-context.ts", import.meta.url).href,
-      ),
-    )
-    .replace(
-      '"../_shared/tutor-prompt.ts"',
-      JSON.stringify(
-        new URL("../supabase/functions/_shared/tutor-prompt.ts", import.meta.url).href,
-      ),
     );
   const js = stripTypeScriptTypes(source, { mode: "transform", disableExperimentalWarning: true });
   await import(
@@ -116,7 +101,7 @@ test("semantic selection validates the topic and returns only supplied bank IDs"
   const response = await invoke({
     action: "selectQuizQuestions",
     data: {
-      topic: "chemical bonding",
+      topic: "questions about orbital overlap",
       count: 5,
       examName: "Mixed JEE",
       candidates: [
@@ -158,20 +143,18 @@ test("random and out-of-syllabus topics are rejected before selection or generat
 test("generation validates answer keys and strips invented provenance", async (t) => {
   let calls = 0;
   t.mock.method(globalThis, "fetch", async () => {
-    const output =
-      calls++ === 0
-        ? { valid: true, topic: "Kinematics" }
-        : {
-            questions: [
-              {
-                question: "What is the SI unit of acceleration?",
-                options: ["m/s", "m/s²", "m", "s"],
-                answerIndex: 1,
-                explanation: "Acceleration is change in velocity per unit time, measured in m/s².",
-                source: { name: "Fake paper" },
-              },
-            ],
-          };
+    calls++;
+    const output = {
+      questions: [
+        {
+          question: "What is the SI unit of acceleration?",
+          options: ["m/s", "m/s²", "m", "s"],
+          answerIndex: 1,
+          explanation: "Acceleration is change in velocity per unit time, measured in m/s².",
+          source: { name: "Fake paper" },
+        },
+      ],
+    };
     return Response.json({
       choices: [{ message: { content: JSON.stringify(output) }, finish_reason: "stop" }],
     });
@@ -186,6 +169,56 @@ test("generation validates answer keys and strips invented provenance", async (t
   assert.equal(questions[0].origin, "generated");
   assert.equal(questions[0].source, undefined);
   assert.equal(questions[0].answerIndex, 1);
+  assert.equal(calls, 1, "recognized chapters need no extra topic-validation request");
+});
+
+test("IUPAC generation accepts structure diagrams without a separate classification call", async (t) => {
+  const diagram = {
+    type: "molecule",
+    title: "Compound structure",
+    nodes: [
+      { id: "a", label: "CH3", x: 40, y: 80 },
+      { id: "b", label: "CH2OH", x: 140, y: 80 },
+    ],
+    edges: [{ from: "a", to: "b", order: 1 }],
+  };
+  const question = {
+    question: `What is the IUPAC name?\n\n\`\`\`diagram\n${JSON.stringify(diagram)}\n\`\`\``,
+    options: ["Methanol", "Ethanol", "Propan-1-ol", "Ethanal"],
+    answerIndex: 1,
+    explanation: "There are two carbon atoms and a terminal hydroxyl group.",
+  };
+  const provider = t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const request = JSON.parse(init.body);
+    assert.match(request.messages[0].content, /molecule diagram/);
+    assert.equal(JSON.parse(request.messages[1].content).topic, "IUPAC Nomenclature");
+    return Response.json({
+      choices: [
+        { message: { content: JSON.stringify({ questions: [question] }) }, finish_reason: "stop" },
+      ],
+    });
+  });
+  const invoke = await loadFunction(t, "study-ai");
+  const response = await invoke({
+    action: "generateQuizFallback",
+    data: { topic: "iupac", count: 1 },
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).questions[0].question, question.question);
+  assert.equal(provider.mock.callCount(), 1);
+});
+
+test("oversized selections fail before provider calls", async (t) => {
+  const provider = t.mock.method(globalThis, "fetch", () => {
+    throw new Error("Unexpected provider request");
+  });
+  const invoke = await loadFunction(t, "study-ai");
+  const oversized = await invoke({
+    action: "selectQuizQuestions",
+    data: { topic: "iupac", count: 1, candidates: Array(1001).fill({}) },
+  });
+  assert.equal(oversized.status, 400);
+  assert.equal(provider.mock.callCount(), 0);
 });
 
 test("selection rejects fabricated IDs instead of opening an unrelated quiz", async (t) => {
@@ -195,9 +228,7 @@ test("selection rejects fabricated IDs instead of opening an unrelated quiz", as
       choices: [
         {
           message: {
-            content: JSON.stringify(
-              calls++ === 0 ? { valid: true, topic: "Kinematics" } : { ids: ["fabricated"] },
-            ),
+            content: JSON.stringify({ ids: ["fabricated"] }),
           },
           finish_reason: "stop",
         },

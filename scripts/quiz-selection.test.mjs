@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { selectQuiz } from "../src/lib/quiz-selection.ts";
+import { selectQuiz, quizSelectionCandidates } from "../src/lib/quiz-selection.ts";
 import { structuredTopicMatches, resolveTopic } from "../src/lib/quiz-search.ts";
 import { validateGeneratedQuestions } from "../supabase/functions/_shared/quiz-validation.ts";
 
@@ -185,14 +185,56 @@ test("difficulty stays strict and blank mixed practice never generates", async (
   const result = await selectQuiz(
     { ...request, difficulty: "hard" },
     fixture({
-      select: async ({ candidates }) => {
-        assert.deepEqual(
-          candidates.map((q) => q.id),
-          ["semantic"],
-        );
-        return { valid: true, topic: "Chemical Bonding", ids: ["semantic"] };
+      generate: async (data) => {
+        assert.equal(data.difficulty, "hard");
+        return { questions: [generated] };
       },
     }),
   );
-  assert.equal(result.questions[0].answerIndex, 1);
+  assert.equal(result.questions[0].origin, "generated");
+});
+
+test("IUPAC aliases use Chemistry and generate when no sourced structures are available", async () => {
+  for (const topic of ["iupac", "IUPAC nomenclature", "organic nomenclature"]) {
+    assert.equal(resolveTopic(topic)[0], "IUPAC Nomenclature");
+    const result = await selectQuiz(
+      { ...request, topic },
+      fixture({
+        generate: async (data) => {
+          assert.equal(data.topic, "IUPAC Nomenclature");
+          return { questions: [generated] };
+        },
+      }),
+    );
+    assert.equal(result.questions.length, 1);
+  }
+  assert.equal(
+    structuredTopicMatches(
+      [{ ...bank[0], question: "Find the IUPAC name of this compound." }],
+      "iupac",
+    ).length,
+    1,
+  );
+});
+
+test("semantic requests remain bounded for large banks and prioritize topic metadata", () => {
+  const large = Array.from({ length: 7000 }, (_, i) => ({
+    ...bank[0],
+    id: `q-${i}`,
+    question: `${"Long text ".repeat(80)} ${i}`,
+    topic: i === 6999 ? "Organic Chemistry" : "",
+    tags: [],
+  }));
+  const items = quizSelectionCandidates(large, "organic chemistry");
+  assert.ok(items.length <= 40);
+  assert.equal(items[0].id, "q-6999");
+  const payload = items.map(({ id, subject, topic, tags, question, options }) => ({
+    id,
+    subject,
+    topic,
+    tags,
+    question,
+    options,
+  }));
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 28000);
 });

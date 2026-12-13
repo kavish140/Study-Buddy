@@ -6,6 +6,8 @@ import tsconfigPaths from "vite-tsconfig-paths";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
+  // mhchem registers commands on KaTeX; all renderers must share that instance.
+  resolve: { dedupe: ["katex"] },
   plugins: [
     cloudflare({ viteEnvironment: { name: "ssr" } }),
     tanstackStart(),

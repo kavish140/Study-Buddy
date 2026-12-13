@@ -1355,6 +1355,18 @@
   font-size: 1em;
 }
 
+.markdown-content .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.4rem 0;
+}
+
+.markdown-content > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* Inline math container */
 .inline-math {
   display: inline;

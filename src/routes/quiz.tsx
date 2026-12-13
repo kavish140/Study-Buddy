@@ -2,8 +2,8 @@ import { createFileRoute } from "@tanstack/react-router";
 import { todayIST } from "@/lib/date-utils";
 import { useState, useEffect, useRef } from "react";
 import { toast } from "sonner";
-import { Loader2, Sparkles, RotateCcw, Check, X } from "lucide-react";
-import { uid, XP_REWARDS, type SavedQuiz, type QuizQuestion } from "@/lib/storage";
+import { Loader2, Sparkles } from "lucide-react";
+import { uid, XP_REWARDS, type SavedQuiz } from "@/lib/storage";
 import { hasImportedQuestionBank, quizExamOptions } from "@/lib/question-bank";
 import { getHybridQuizQuestions } from "@/lib/ai.functions";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -17,10 +17,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { cn } from "@/lib/utils";
 import { useTutorial } from "@/components/TutorialProvider";
-import { MarkdownContent } from "@/components/MarkdownContent";
-import { withoutInlineCredit } from "@/lib/legal";
+import { QuizRunner } from "@/components/QuizRunner";
+import { enterQuizFullscreen, leaveQuizFullscreen } from "@/lib/quiz-fullscreen";
 
 export const Route = createFileRoute("/quiz")({
   head: () => ({
@@ -78,6 +77,24 @@ function QuizPage() {
   const [progress, setProgress] = useState("");
   const [quizError, setQuizError] = useState<string | null>(null);
   const [active, setActive] = useState<SavedQuiz | null>(null);
+  const ownsFullscreen = useRef(false);
+  const fullscreenWanted = useRef(false);
+  const fullscreenMounted = useRef(true);
+  const openFullscreen = () => {
+    void enterQuizFullscreen().then((entered) => {
+      if (!entered) return;
+      if (!fullscreenMounted.current || !fullscreenWanted.current) void leaveQuizFullscreen();
+      else ownsFullscreen.current = true;
+    });
+  };
+  useEffect(() => {
+    fullscreenMounted.current = true;
+    return () => {
+      fullscreenMounted.current = false;
+      fullscreenWanted.current = false;
+      if (ownsFullscreen.current) void leaveQuizFullscreen();
+    };
+  }, []);
 
   const handleGenerate = async (retryCount = 0) => {
     if (requestInFlight.current) return;
@@ -86,6 +103,8 @@ function QuizPage() {
       return;
     }
     requestInFlight.current = true;
+    fullscreenWanted.current = true;
+    openFullscreen();
     setLoading(true);
     setQuizError(null);
     try {
@@ -133,6 +152,11 @@ function QuizPage() {
       // Save errors are surfaced via saveMutation’s top-level onError toast.
       const msg = e instanceof Error ? e.message : "Unable to select bank questions";
       setQuizError(msg);
+      fullscreenWanted.current = false;
+      if (ownsFullscreen.current) {
+        ownsFullscreen.current = false;
+        void leaveQuizFullscreen();
+      }
       toast.error(msg, {
         action:
           retryCount < 2
@@ -148,7 +172,7 @@ function QuizPage() {
     }
   };
 
-  const saveScore = (quiz: SavedQuiz, score: number) => {
+  const saveScore = (quiz: SavedQuiz, score: number, answers: Record<number, number>) => {
     // Upsert the quiz with the final score. If the initial fire-and-forget save in
     // handleGenerate failed, this acts as a fallback INSERT of the quiz+score.
     saveMutation.mutate(
@@ -163,14 +187,33 @@ function QuizPage() {
     // Award XP for correct answers (fire-and-forget; non-blocking).
     const isPerfect = score === quiz.questions.length;
     api.awardXP(score * XP_REWARDS.quiz_correct, { quizPerfect: isPerfect }).catch(() => {});
+    const wrongCards = quiz.questions
+      .filter((q, i) => answers[i] !== q.answerIndex)
+      .map((q) => ({
+        question: q.question,
+        answer: q.options[q.answerIndex],
+        explanation: q.explanation || undefined,
+        subject: quiz.topic,
+        source: "quiz" as const,
+        ease_factor: 2.5,
+        interval_days: 1,
+        repetitions: 0,
+        next_review: todayIST(),
+      }));
+    if (wrongCards.length) void api.saveReviewCards(wrongCards).catch(() => {});
   };
 
   if (active) {
     return (
       <QuizRunner
         quiz={active}
-        onFinish={(s) => saveScore(active, s)}
-        onClose={() => setActive(null)}
+        onFinish={(score, answers) => saveScore(active, score, answers)}
+        onClose={() => {
+          fullscreenWanted.current = false;
+          ownsFullscreen.current = false;
+          void leaveQuizFullscreen();
+          setActive(null);
+        }}
       />
     );
   }
@@ -305,7 +348,11 @@ function QuizPage() {
                     (question) => question.source || question.origin === "generated",
                   )
                 }
-                onClick={() => setActive(q)}
+                onClick={() => {
+                  fullscreenWanted.current = true;
+                  openFullscreen();
+                  setActive(q);
+                }}
               >
                 {q.questions.every((question) => question.source || question.origin === "generated")
                   ? "Retake"
@@ -315,194 +362,6 @@ function QuizPage() {
           ))}
         </div>
       )}
-    </div>
-  );
-}
-
-function QuizRunner({
-  quiz,
-  onFinish,
-  onClose,
-}: {
-  quiz: SavedQuiz;
-  onFinish: (score: number) => void;
-  onClose: () => void;
-}) {
-  const [answers, setAnswers] = useState<Record<number, number>>({});
-  const [submitted, setSubmitted] = useState(false);
-
-  const score = quiz.questions.reduce((s, q, i) => s + (answers[i] === q.answerIndex ? 1 : 0), 0);
-
-  const handleSubmit = () => {
-    setSubmitted(true);
-    onFinish(score);
-
-    // Auto-save wrong answers as spaced-repetition review cards
-    const wrongCards = quiz.questions
-      .filter((q, i) => answers[i] !== q.answerIndex)
-      .map((q) => ({
-        question: q.question,
-        answer: q.options[q.answerIndex],
-        explanation: q.explanation || undefined,
-        subject: quiz.topic,
-        source: "quiz" as const,
-        ease_factor: 2.5,
-        interval_days: 1,
-        repetitions: 0,
-        next_review: todayIST(),
-      }));
-    if (wrongCards.length > 0) {
-      api.saveReviewCards(wrongCards).catch(() => {});
-    }
-  };
-
-  return (
-    <div className="max-w-3xl mx-auto px-6 py-10 animate-fade-up">
-      <div className="flex items-center justify-between">
-        <div>
-          <div className="text-xs text-muted-foreground">Quiz</div>
-          <h1 className="text-2xl font-semibold tracking-tight">{quiz.topic}</h1>
-        </div>
-        <Button variant="ghost" onClick={onClose}>
-          Close
-        </Button>
-      </div>
-
-      <div className="mt-6 space-y-4">
-        {quiz.questions.map((q: QuizQuestion, i) => (
-          <div key={`q-${i}-${q.question.slice(0, 20)}`} className="p-5 rounded-2xl card-light">
-            <div className="text-xs text-muted-foreground mb-1">Question {i + 1}</div>
-            <div className="text-xs text-muted-foreground mb-2">
-              {q.origin === "generated"
-                ? "AI-generated practice"
-                : `Question bank${q.source?.name ? ` · ${q.source.name}` : ""}`}
-            </div>
-            {/* Question text — MarkdownContent renders inline LaTeX like $\sin x$ */}
-            <div className="font-medium text-sm leading-relaxed">
-              <MarkdownContent content={q.question} />
-            </div>
-            <div className="grid gap-2 mt-3">
-              {q.options.map((opt, oi) => {
-                const chosen = answers[i] === oi;
-                const correct = q.answerIndex === oi;
-                const showState = submitted;
-                return (
-                  // Using div[role=button] instead of <button> so that MarkdownContent's
-                  // block-level elements (e.g. display math <div>) are valid HTML children.
-                  <div
-                    key={oi}
-                    role="button"
-                    tabIndex={submitted ? -1 : 0}
-                    aria-pressed={chosen}
-                    aria-disabled={submitted}
-                    onClick={() => !submitted && setAnswers({ ...answers, [i]: oi })}
-                    onKeyDown={(e) =>
-                      !submitted &&
-                      (e.key === "Enter" || e.key === " ") &&
-                      setAnswers({ ...answers, [i]: oi })
-                    }
-                    className={cn(
-                      "text-left px-4 py-2.5 rounded-lg border text-sm transition-colors select-none",
-                      !submitted && "cursor-pointer",
-                      submitted && "cursor-default",
-                      !showState && chosen && "border-[color:var(--feat-quiz)]",
-                      !showState && !chosen && "border-border hover:border-primary/50",
-                      showState && correct && "border-[color:var(--feat-quiz)]",
-                      showState && chosen && !correct && "border-[#ef4444]",
-                      showState && !chosen && !correct && "border-border opacity-60",
-                    )}
-                    style={{
-                      background:
-                        !showState && chosen
-                          ? "var(--feat-quiz-bg)"
-                          : showState && correct
-                            ? "var(--feat-quiz-bg)"
-                            : showState && chosen && !correct
-                              ? "rgba(239,68,68,0.1)"
-                              : undefined,
-                      color:
-                        !showState && chosen
-                          ? "var(--feat-quiz)"
-                          : showState && correct
-                            ? "var(--feat-quiz)"
-                            : showState && chosen && !correct
-                              ? "#ef4444"
-                              : undefined,
-                    }}
-                  >
-                    <span className="inline-flex items-start gap-2">
-                      <span className="shrink-0 mt-0.5">
-                        {showState && correct && <Check className="h-4 w-4" />}
-                        {showState && chosen && !correct && <X className="h-4 w-4" />}
-                        {(!showState || (!correct && !chosen)) && (
-                          <span className="text-xs font-bold opacity-50">
-                            {String.fromCharCode(65 + oi)}.
-                          </span>
-                        )}
-                      </span>
-                      {/* Option text — MarkdownContent renders inline LaTeX */}
-                      <span className="flex-1">
-                        <MarkdownContent content={opt} />
-                      </span>
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-            {submitted && (
-              <div className="mt-3 border-t border-border pt-3">
-                <span className="text-xs font-semibold text-foreground uppercase tracking-wide">
-                  Explanation
-                </span>
-                <div className="mt-1.5 text-sm text-muted-foreground">
-                  <MarkdownContent content={withoutInlineCredit(q.explanation)} />
-                </div>
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-
-      <div
-        className="sticky bottom-0 mt-6 p-4 border-t border-border flex items-center justify-between"
-        style={{ background: "var(--background)" }}
-      >
-        {submitted ? (
-          <>
-            <div className="font-medium">
-              Score:{" "}
-              <span className="text-gradient text-lg">
-                {score}/{quiz.questions.length}
-              </span>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  setAnswers({});
-                  setSubmitted(false);
-                }}
-              >
-                <RotateCcw className="h-4 w-4 mr-1" /> Retry
-              </Button>
-              <Button onClick={onClose}>Done</Button>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="text-sm text-muted-foreground">
-              {Object.keys(answers).length}/{quiz.questions.length} answered
-            </div>
-            <Button
-              onClick={handleSubmit}
-              disabled={Object.keys(answers).length !== quiz.questions.length}
-              className="bg-gradient-primary"
-            >
-              Submit
-            </Button>
-          </>
-        )}
-      </div>
     </div>
   );
 }
